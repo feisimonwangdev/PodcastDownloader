@@ -19,3 +19,4 @@ state/
 
 # ---- Local agent & project memory (not for public repo) ----
 .workbuddy/
+.pipeline.lock

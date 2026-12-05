@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import sys
 from pathlib import Path
 
@@ -237,6 +238,16 @@ def main():
     args = parser.parse_args()
     vols = [args.vol] if args.vol else None
 
+    # 单实例锁：防止看护/手动任务并发，导致同一集重复提交 ASR
+    lock_path = PROJECT_ROOT / ".pipeline.lock"
+    lock_file = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("[pipeline] 已有实例在运行，退出（避免重复提交）")
+        lock_file.close()
+        return 3
+
     stages = {
         "status": show_status,
         "transcribe": lambda: stage_transcribe(vols=vols, verbose=True),
@@ -245,7 +256,11 @@ def main():
         "all": lambda: stage_all(vols),
         "sync": lambda: stage_sync(in_dir=args.in_dir, verbose=True),
     }
-    return stages[args.stage]()
+    try:
+        return stages[args.stage]()
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
 
 
 if __name__ == "__main__":

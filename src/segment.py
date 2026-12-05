@@ -270,6 +270,10 @@ def stage_segment(bases=None, vols=None, verbose=True):
             else:
                 segments = mapped
                 tag = "LLM"
+            # LLM 返回空数组时兜底为启发式切分，避免下次 sync 再次调用 LLM（重复计费）
+            if not segments:
+                segments = _heuristic_segments(full_lines, vol)
+                tag = "heuristic-empty"
             with open(sp, "w", encoding="utf-8") as f:
                 json.dump(segments, f, ensure_ascii=False, indent=2)
             if verbose:

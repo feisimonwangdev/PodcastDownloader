@@ -148,7 +148,9 @@ def stage_transcribe(bases=None, vols=None, verbose=True):
                    if not _raw_path(b).exists()]
     else:
         want = {str(x) for x in vols}
-        targets = [(p, v, b) for (p, v, b) in resource_targets() if v in want]
+        # 与默认分支一致：已转录（raw 存在）的集跳过，避免 --vol 重复提交 ASR
+        targets = [(p, v, b) for (p, v, b) in resource_targets()
+                   if v in want and not _raw_path(b).exists()]
 
     if not targets:
         if verbose:
