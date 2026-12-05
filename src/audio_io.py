@@ -79,9 +79,21 @@ def _upload_via_gh(mp3: Path, repo: str, tag: str):
             capture_output=True, text=True, timeout=60)
         if c.returncode != 0:
             return None
+    # 资产已存在则直接复用，避免重复上传（本机到 GitHub 上行较慢，60MB 需十余分钟）
+    ex = subprocess.run(
+        ["gh", "release", "view", tag, "--repo", repo, "--json", "assets"],
+        capture_output=True, text=True, timeout=30)
+    if ex.returncode == 0:
+        try:
+            for a in (json.loads(ex.stdout or "{}").get("assets") or []):
+                if a.get("name") == asset_name:
+                    return (a.get("downloadUrl")
+                            or f"https://github.com/{repo}/releases/download/{tag}/{quote(asset_name)}")
+        except Exception:
+            pass
     u = subprocess.run(
         ["gh", "release", "upload", tag, str(mp3), "--repo", repo, "--clobber"],
-        capture_output=True, text=True, timeout=600)
+        capture_output=True, text=True, timeout=3600)
     if u.returncode != 0:
         return None
     qv = subprocess.run(
@@ -153,7 +165,7 @@ def _upload_via_api(mp3: Path, repo: str, tag: str, token: str):
          "-H", "Content-Type: application/octet-stream",
          "--data-binary", f"@{mp3}",
          f"{api}/repos/{repo}/releases/{rel_id}/assets?name={quote(asset_name)}"],
-        capture_output=True, text=True, timeout=620)
+        capture_output=True, text=True, timeout=3700)
     try:
         return json.loads(up.stdout).get("browser_download_url")
     except Exception:
