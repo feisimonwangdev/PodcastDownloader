@@ -14,6 +14,7 @@
 已存在同名文件则跳过（不重复下载）。
 """
 
+import html
 import json
 import re
 import subprocess
@@ -21,11 +22,17 @@ import sys
 import time
 from pathlib import Path
 
-from src.utils import series_resources_dir, PROJECT_ROOT
+from src.utils import (
+    series_resources_dir, series_out_dir, PROJECT_ROOT, atomic_write_text,
+)
 
 # URL -> base 缓存：命中即跳过页面解析（避免每次 rerun 对所有链接发起 HTTP 抓取）。
 # 只记录「成功解析」的链接；失败链接不入缓存，下次运行自动重试。
 LINKS_CACHE_PATH = PROJECT_ROOT / "state" / "links.json"
+
+# base -> 音频直链（og:audio）缓存：供 transcribe 阶段直接提交给阿里云 ASR，
+# 无需等 GitHub Release 上传；转录完成后自动清理。
+AUDIO_URLS_PATH = PROJECT_ROOT / "state" / "audio_urls.json"
 
 
 def load_link_cache():
@@ -39,23 +46,62 @@ def load_link_cache():
 
 def save_link_cache(cache):
     """原子写回 URL -> base 缓存。"""
-    LINKS_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = LINKS_CACHE_PATH.with_name(LINKS_CACHE_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=1, sort_keys=True),
-                   encoding="utf-8")
-    tmp.replace(LINKS_CACHE_PATH)
+    atomic_write_text(
+        LINKS_CACHE_PATH,
+        json.dumps(cache, ensure_ascii=False, indent=1, sort_keys=True),
+    )
 
 
-def cached_base(cache, url):
-    """缓存命中且对应音频文件仍存在时返回 base，否则返回 None。
+def load_audio_urls():
+    """读取 state/audio_urls.json（base -> 远端音频直链）；不存在或损坏时返回空 dict。"""
+    try:
+        data = json.loads(AUDIO_URLS_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
-    文件存在性校验可自动处理缓存过期场景（音频被删、系列文件改名导致前缀变化）。
+
+def save_audio_urls(mapping):
+    """原子写回 base -> 音频直链映射。"""
+    atomic_write_text(
+        AUDIO_URLS_PATH,
+        json.dumps(mapping, ensure_ascii=False, indent=1, sort_keys=True),
+    )
+
+
+def set_audio_url(base, audio_url):
+    """记录单集的远端音频直链，供后续 ASR 直传使用。"""
+    if not base or not audio_url:
+        return
+    urls = load_audio_urls()
+    if urls.get(base) != audio_url:
+        urls[base] = audio_url
+        save_audio_urls(urls)
+
+
+def _raw_ready(base):
+    """对应的 ASR raw JSON 已落盘且非空，则音频已转录完成、无需重下。"""
+    raw = series_out_dir(base) / (base + "_Transcription.raw.json")
+    return raw.exists() and raw.stat().st_size > 20
+
+
+def _episode_ready(base):
+    """本地音频文件存在，或对应 raw JSON 已完成转录，均视为无需重新下载。"""
+    dest = series_resources_dir(base) / (base + ".m4a")
+    return dest.exists() or _raw_ready(base)
+
+
+def cached_base(cache, url, prefix=None):
+    """缓存命中且音频仍在本地（或已完成转录）时返回 base，否则返回 None。
+
+    同时校验 prefix 与产物存在性，自动处理缓存过期场景（音频与产物均被删、系列文件改名）。
     """
     base = cache.get(url)
     if not base:
         return None
-    dest = series_resources_dir(base) / (base + ".m4a")
-    return base if dest.exists() else None
+    if prefix and not base.startswith(prefix):
+        return None
+    return base if _episode_ready(base) else None
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -89,7 +135,7 @@ def read_link_files(in_dir):
 
 
 def _fetch(url, timeout=30, referer=None):
-    cmd = ["curl", "-sSL", "--max-time", str(timeout), "-A", UA, "-o", "-"]
+    cmd = ["curl", "-fsSL", "--max-time", str(timeout), "-A", UA, "-o", "-"]
     if referer:
         cmd += ["-e", referer]
     cmd.append(url)
@@ -99,16 +145,16 @@ def _fetch(url, timeout=30, referer=None):
     return r.stdout
 
 
-def _meta(html, prop):
+def _meta(html_text, prop):
     pats = [
         re.compile(r'<meta[^>]+property=["\']' + re.escape(prop) + r'["\'][^>]*?content=["\'](.*?)["\']', re.I | re.S),
         re.compile(r'<meta[^>]+content=["\'](.*?)["\'][^>]*?property=["\']' + re.escape(prop) + r'["\']', re.I | re.S),
         re.compile(r'<meta[^>]+name=["\']' + re.escape(prop) + r'["\'][^>]*?content=["\'](.*?)["\']', re.I | re.S),
     ]
     for p in pats:
-        m = p.search(html)
+        m = p.search(html_text)
         if m:
-            return m.group(1).strip()
+            return html.unescape(m.group(1).strip())
     return None
 
 
@@ -153,35 +199,54 @@ def resolve_episode(url, prefix):
 
 def _download_file(url, dest, referer, attempts=2):
     dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
     last = None
     for att in range(1, attempts + 1):
         try:
+            if part.exists():
+                part.unlink()
             r = subprocess.run(
-                ["curl", "-sSL", "--max-time", "900", "-A", UA,
+                ["curl", "-fsSL", "--max-time", "900", "-A", UA,
                  "-e", referer or "https://www.xiaoyuzhoufm.com/",
-                 "-o", str(dest), url],
+                 "-o", str(part), url],
                 capture_output=True, text=True, timeout=920)
             if r.returncode != 0:
-                raise RuntimeError((r.stderr or "").strip()[:160])
-            if dest.stat().st_size < 1024:
+                raise RuntimeError((r.stderr or f"curl exit {r.returncode}").strip()[:160])
+            if not part.exists() or part.stat().st_size < 1024:
                 raise RuntimeError("文件过小 (<1KB)，可能下载失败")
+            part.replace(dest)
             return
         except Exception as e:
+            if part.exists():
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
             last = e
             if att < attempts:
                 print(f"      [retry {att}] 下载失败: {e}", file=sys.stderr, flush=True)
                 time.sleep(3)
+        except BaseException:
+            if part.exists():
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+            raise
     raise last
 
 
 def download_episode(url, prefix, force=False):
     """下载单集音频到 resources/<前缀>Vol.<号>.m4a。
 
-    返回 (base, newly_downloaded)。已存在同名文件则跳过（newly=False）。
+    返回 (base, newly_downloaded)。本地已有音频或已完成转录（raw JSON 存在）则跳过（newly=False）。
+    解析到的音频直链（og:audio）会写入 state/audio_urls.json，供 ASR 直接提交。
     """
     vol, audio_url, title, base = resolve_episode(url, prefix)
+    if not _raw_ready(base):
+        set_audio_url(base, audio_url)
     dest = series_resources_dir(base) / (base + ".m4a")
-    if dest.exists() and not force:
+    if _episode_ready(base) and not force:
         return base, False
     print(f"      ↓ 下载音频 -> {dest.name} (Vol.{vol})", file=sys.stderr, flush=True)
     _download_file(audio_url, dest, referer=url)

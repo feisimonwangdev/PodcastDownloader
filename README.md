@@ -72,23 +72,25 @@ brew install ffmpeg   # 本地 m4a 兜底转码为 mp3
 
 ```bash
 python3 pipeline.py status                 # 查看进度
-python3 pipeline.py all                    # 全流水线：读取 in/ 下载 -> 转录 -> 稿本 -> 分段
-python3 pipeline.py transcribe --vol 101  # 单集：ASR 转录
+python3 pipeline.py all                    # 全流水线：下载 -> 转录 -> 稿本 -> 分段 -> 备份
+python3 pipeline.py transcribe --vol 101  # 单集：ASR 转录（直链优先，失败自动回退阿里云临时 OSS）
 python3 pipeline.py transcript --vol 101  # 单集：生成可读稿
 python3 pipeline.py segment    --vol 101  # 单集：LLM 分段
-python3 pipeline.py sync                   # 读取 in/ 链接 -> 下载 -> 转录 -> 分段（推荐）
+python3 pipeline.py backup     --vol 101  # 单集：转码 mp3 备份到 GitHub Release 并清理本地 m4a
+python3 pipeline.py sync                   # 读取 in/ 链接 -> 下载 -> 转录 -> 分段 -> 备份（推荐）
 ```
 
-> `all` 与 `sync` 现已等价：都会先读取 `in/*.txt` 下载新链接，再跑转录/稿本/分段全流程；`all` 额外支持 `--vol` 仅处理单集。
+> `all` 与 `sync` 都会先读取 `in/*.txt` 下载新链接，再跑转录/稿本/分段，最后自动执行 GitHub Release 备份（支持 `--no-backup` 跳过、`--keep-local` 保留本地 `.m4a`）；`all` 额外支持 `--vol` 仅处理单集。
 
 处理流程：
 
 ```
-resources/<前缀>/<base>.m4a
+in/<前缀>.txt  →  download (本地 .m4a + 缓存 og:audio 直链)
    │
-   ▼ transcribe   — 转码为 mp3 → 上传 GitHub Release → paraformer-v2 ASR → raw JSON
+   ▼ transcribe   — 优先直传小宇宙 og:audio 给 paraformer-v2（失败/本地音频自动回退阿里云临时 OSS）→ raw JSON
    ▼ transcript   — raw JSON → 角色分离对话文本
    ▼ segment      — transcript → LLM 问答切分
+   ▼ backup       — 转码 16kHz 单声道 mp3 → 备份至 GitHub Release → 确认备份且已转录后自动删除本地 .m4a
 ```
 
 ## 从链接批量下载并跑全流程（in/ + sync）
@@ -121,18 +123,9 @@ python3 pipeline.py sync
    作为期号、从 `og:audio` 解析音频直链；保存到
    `resources/<系列>/<前缀>Vol.<号>.m4a`（`<系列>` 为 base 中 `_Vol.` 之前部分，
    如 Qianjing；前缀来自 `.txt` 文件名，绝不硬编码）。
-2. **转录 / 稿本 / 分段**：对已下载音频依次执行三阶段。
+2. **转录 / 稿本 / 分段**：优先把解析到的 `og:audio` 直链直接交给阿里云 `paraformer-v2`（不再等待 GitHub 上传；直链失败或处理本地已有音频时自动回退为 `ffmpeg 16kHz mp3 → DashScope 临时 OSS`），然后依次生成可读稿与分段。
+3. **备份（末尾执行，不阻塞出稿）**：将本地 `.m4a` 转码为 16kHz 单声道 `.mp3` 上传到 **GitHub Release**（默认 `feisimonwangdev/PodcastDownloader`，可用 `GITHUB_REPO` 覆盖；优先使用 `gh` CLI，回退 GitHub REST API 需 `GITHUB_TOKEN`）。确认备份成功且已完成转录后，自动删除本地 `.m4a` 释放磁盘空间；若备份失败不影响已产出的文本，后续执行 `python3 pipeline.py backup` 即可补传。
 
-**幂等续跑**：每个阶段都按产物是否存在来跳过——已下载的不再下、已转录的
-不再转录、已分段的不再分段。中途失败或新增链接后重新运行 `sync` 即可，**缺哪
-补哪**，不会重复消耗 ASR/LLM 额度。运行结束会打印总结（下载/转录/稿本/分段
-各自的新增·已存在·失败计数）。
+**幂等续跑**：每个阶段都按产物是否存在来跳过——已下载或已转录的不再重下、已转录的不再转录、已分段的不再分段、Release 已有资产的不再重传。中途失败或新增链接后重新运行 `sync` 即可，**缺哪补哪**，不会重复消耗 ASR/LLM 额度。
 
 > 新增一个播客系列只需在 `in/` 放一个 `Xxxxxx.txt` 并填入链接，无需改动任何代码。
-
-转录阶段读取 **本地** `resources/<前缀>/`，经 ffmpeg 转码为 mp3 后，上传到
-**GitHub Release**（默认 `feisimonwangdev/PodcastDownloader`，可用 `GITHUB_REPO`
-覆盖）得到公开下载 URL，再提交给 paraformer-v2。上传优先使用已登录的 `gh`
-CLI，未登录时回退到 GitHub REST API（需 `GITHUB_TOKEN`）。
-
-> ⚠️ 托管音频的仓库必须是**公开**仓库，否则 ASR 服务端无法匿名拉取音频。

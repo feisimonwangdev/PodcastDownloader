@@ -9,7 +9,9 @@
 import json
 from pathlib import Path
 
-from src.utils import OUT_DIR, fmt_ts, speaker_label, parse_base, series_out_dir
+from src.utils import (
+    OUT_DIR, fmt_ts, speaker_label, parse_base, series_out_dir, atomic_write_text,
+)
 
 NL = chr(10)
 
@@ -91,25 +93,25 @@ def stage_transcript(bases=None, vols=None, verbose=True):
             print("无待生成 transcript 的 raw JSON")
         return 0
 
-    total = 0
+    total, failed = 0, 0
     for raw_path in raws:
         base = _base_from_raw(raw_path)
         tx_path = series_out_dir(base) / (base + "_Transcript.txt")
-        if tx_path.exists():
+        if tx_path.exists() and tx_path.stat().st_size > 0:
             if verbose:
                 print(f"{base}: transcript 已存在")
             total += 1
             continue
         try:
             transcript = generate_transcript(raw_path)
-            tx_path.parent.mkdir(parents=True, exist_ok=True)
-            tx_path.write_text(transcript, encoding="utf-8")
+            atomic_write_text(tx_path, transcript)
             if verbose:
                 print(f"{base}: {transcript.count(NL)} 行")
             total += 1
         except Exception as e:
+            failed += 1
             if verbose:
                 print(f"{base}: 失败 {e}")
     if verbose:
         print(NL + "transcript 生成完成: " + str(total) + " 个")
-    return 0
+    return 0 if failed == 0 else 1

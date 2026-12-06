@@ -27,6 +27,22 @@ RESOURCES_DIR = PROJECT_ROOT / "resources"
 OUT_DIR = PROJECT_ROOT / "out"
 
 
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """原子写文本文件（同目录临时文件 + replace），避免中断留下半截文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding=encoding)
+        tmp.replace(path)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
 # ---------------------------------------------------------------------------
 # dotenv —— 与 DeepBrain 保持一致的零依赖实现（已设环境变量优先）
 # ---------------------------------------------------------------------------
@@ -132,13 +148,13 @@ class _TransientError(Exception):
 
 
 # 配额/鉴权类错误关键词（命中即判定为不可重试 -> 直接 fallback 到下一模型）
-# 注意：刻意不使用裸数字 '429'/'401'/'403'，以免误命中错误体里的 id/随机数。
+# 注意：刻意不包含裸数字 '429'/'401'/'403' 与 'rate limit'/'rate_limit'，
+# 以免误把瞬时 429 限流判成永久配额耗尽而跳过同模型重试。
 _QUOTA_HINTS = (
     "quota", "额度", "余额", "余额不足", "balance", "insufficient",
-    "token", "exhausted", "用完", "用尽", "rate limit", "rate_limit",
+    "exhausted", "用完", "用尽",
     "forbidden", "unauthorized", "invalid api key", "invalid apikey",
-    "api key", "鉴权", "无权", "无权限", "subscription", "exceed",
-    "limit reached", "上限",
+    "api key", "鉴权", "无权", "无权限", "subscription", "上限",
 )
 
 
@@ -147,17 +163,18 @@ def _is_quota(status, text):
 
     命中即返回 True（立即 fallback，不重试）：
       * 401/403 鉴权失败；404 模型不存在 —— 永久不可用。
-      * 429 且响应体点名配额（quota/额度/余额/token 耗尽等）—— 属配额；
-        否则视为瞬时限流，允许在同模型重试。
-      * 响应体含配额/鉴权类关键词（token 耗尽、余额不足、quota、forbidden…）。
-    分类依据 HTTP 状态码而非文本里的裸数字，避免误命中 id/随机数中的 '429' 等。
+      * 429 且响应体点名配额/余额耗尽 —— 属配额；
+        普通 429 瞬时限流返回 False，允许在同模型退避重试。
+      * 非 429 错误体含配额/鉴权类关键词。
     """
     low = (text or "").lower()
     if status in (401, 403, 404):
         return True
-    if status == 429 and any(h in low for h in ("quota", "额度", "余额",
-                                                "balance", "token", "exhausted", "用尽", "上限")):
-        return True
+    if status == 429:
+        return any(h in low for h in (
+            "quota", "额度", "余额", "balance", "insufficient",
+            "exhausted", "用完", "用尽", "上限", "subscription",
+        ))
     return any(h in low for h in _QUOTA_HINTS)
 
 

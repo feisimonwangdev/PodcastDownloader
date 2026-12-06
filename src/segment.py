@@ -12,9 +12,16 @@ import re
 import time
 from pathlib import Path
 
-from src.utils import OUT_DIR, load_dotenv, llm_chat, parse_base, series_out_dir
+from src.utils import (
+    OUT_DIR, load_dotenv, llm_chat, parse_base, series_out_dir, atomic_write_text,
+)
 
 NL = chr(10)
+
+# 兼容 SpeakerA~J 以及超过 10 人时的 Speaker10+
+_SPEAKER_RE = re.compile(r"^\s*\[([^\]]*)\]\s*(Speaker[A-Za-z0-9]+):")
+_TS_RE = re.compile(r"\[(\d+:\d+(?::\d+)?\.\d+)\]")
+_PREFIX_STRIP_RE = re.compile(r"^\s*\[[^\]]*\]\s*(?:Speaker[A-Za-z0-9]+:)?\s*")
 
 
 OPEN_KW = ["老师你好", "钱老师", "哈喽", "我的问题是", "我想问", "你好钱",
@@ -22,13 +29,10 @@ OPEN_KW = ["老师你好", "钱老师", "哈喽", "我的问题是", "我想问"
 
 
 def compress_transcript(transcript, max_turns=200, turn_max_chars=50):
-    """压缩 transcript 供 LLM 做分段。
+    """压缩 transcript 供 LLM 做分段（严格保持原时间顺序）。
 
-    关键修正：原先只保留 SpeakerA/SpeakerB 的发言，但 ASR 给的说话人标签是
-    任意分配的（同一集里听众可能是 SpeakerC~G）。若只保留 A/B，听众连线的
-    开场白（老师你好/我的问题是…）会被整体过滤掉，LLM 看不到分段边界，
-    从而把整集误合并成 1 段。现改为保留「所有说话人」的发言，并优先保留
-    含开场白关键字的行，确保分段边界不丢失。
+    保留所有说话人（含 Speaker10+），超长时优先保留含开场白关键字的行、
+    其余按步长均匀抽样，合并后按原始行号排序还原时间轴。
     """
     lines = transcript.split(NL)
     turns, in_header = [], True
@@ -36,26 +40,29 @@ def compress_transcript(transcript, max_turns=200, turn_max_chars=50):
         if in_header:
             if line.strip() == "---":
                 in_header = False
-                continue
             continue
         s = line.strip()
         if not s:
             continue
-        m = re.match(r"^\s*\[[^\]]*\]\s*(Speaker[A-Za-z]+):", s)
+        m = _SPEAKER_RE.match(s)
         if not m:
             continue
-        sp = m.group(1)
+        ts, sp = m.group(1), m.group(2)
         content = lines[i + 1].strip() if i + 1 < len(lines) else ""
-        ts = s.split("]")[0].replace("[", "") if "]" in s else ""
         truncated = content[:turn_max_chars] + ("..." if len(content) > turn_max_chars else "")
         is_open = any(kw in (s + " " + content[:40]) for kw in OPEN_KW)
-        turns.append((is_open, "[" + ts + "] " + sp + ": " + truncated))
-    opens = [t for f, t in turns if f]
-    others = [t for f, t in turns if not f]
-    if len(turns) > max_turns:
-        step = max(1, len(others) // max(1, max_turns - len(opens)))
-        others = others[::step]
-    return NL.join(opens + others)
+        turns.append((i, is_open, f"[{ts}] {sp}: {truncated}"))
+    if len(turns) <= max_turns:
+        return NL.join(t for _, _, t in turns)
+    opens = [(idx, t) for idx, is_open, t in turns if is_open]
+    others = [(idx, t) for idx, is_open, t in turns if not is_open]
+    if len(opens) >= max_turns:
+        kept = opens
+    else:
+        budget = max_turns - len(opens)
+        step = max(1, (len(others) + budget - 1) // budget)
+        kept = sorted(opens + others[::step], key=lambda x: x[0])
+    return NL.join(t for _, t in kept)
 
 
 # 强来电开场标记：一个听众连线通常只出现一次，用作确定性分段边界
@@ -77,10 +84,10 @@ def _opening_boundaries(full_lines):
     """
     he = _header_end(full_lines)
     bounds = []
-    for j in range(max(0, he), len(full_lines) - 2):
+    for j in range(max(0, he), len(full_lines)):
         line = full_lines[j].strip()
         nl = full_lines[j + 1].strip() if j + 1 < len(full_lines) else ""
-        if re.match(r"^\s*\[[^\]]*\]\s*Speaker[A-Za-z]+:", line):
+        if _SPEAKER_RE.match(line):
             c = line + " " + nl[:40]
             if any(kw in c for kw in STRONG_OPEN):
                 bounds.append(j)
@@ -131,24 +138,102 @@ def _enrich_summaries(api_key, base_url, model, segments, vol):
     return segments
 
 
+def _find_first_line(fkw, full_lines, search_start, he):
+    """在 full_lines[search_start:] 中定位段首行，尽量对齐到 [时间戳] SpeakerX: 行。"""
+    fkw = (fkw or "").strip()
+    if not fkw or search_start >= len(full_lines):
+        return None
+    # 1. 优先精确匹配时间戳（LLM 直接复制压缩稿的 [mm:ss.xxx] 时 100% 精准）
+    tm = _TS_RE.search(fkw)
+    if tm:
+        ts_tok = f"[{tm.group(1)}]"
+        for j in range(search_start, len(full_lines)):
+            if ts_tok in full_lines[j]:
+                return j
+    # 2. 按正文前缀由长到短匹配（避免 4 字短串误命中前文）
+    body = _PREFIX_STRIP_RE.sub("", fkw).strip()
+    needles = []
+    for k in (16, 8, 4):
+        s = body[:k].strip()
+        if len(s) >= 2 and s not in needles:
+            needles.append(s)
+    for needle in needles:
+        for j in range(search_start, len(full_lines)):
+            if needle in full_lines[j]:
+                # 命中对话正文行时，回退 1 行以保留 [时间戳] SpeakerX: 头
+                if j > he and j - 1 >= search_start and _SPEAKER_RE.match(full_lines[j - 1]):
+                    return j - 1
+                return j
+    return None
+
+
+def _snap_speaker(idx, lo, hi, full_lines):
+    """在 [lo, hi) 范围内找最接近 idx 的说话人行，避免从句子中间切开。"""
+    best = None
+    best_dist = None
+    for j in range(max(0, lo), min(len(full_lines), hi)):
+        if _SPEAKER_RE.match(full_lines[j]):
+            d = abs(j - idx)
+            if best_dist is None or d < best_dist:
+                best, best_dist = j, d
+    return best if best is not None else idx
+
+
 def _map_llm_segments(llm_segs, full_lines):
+    """将 LLM 分段结果单调、连续地映射到全文行区间，杜绝丢段与相邻段重叠。"""
+    if not llm_segs:
+        return [], []
+    he = _header_end(full_lines)
+    total_lines = len(full_lines)
     n = len(llm_segs)
+
+    # 1. 单调递增定位每段起点
+    starts = [None] * n
+    cursor = he
+    for idx, ls in enumerate(llm_segs):
+        fkw = ls.get("first_line", "") if isinstance(ls, dict) else ""
+        pos = _find_first_line(fkw, full_lines, cursor, he)
+        if pos is not None:
+            starts[idx] = pos
+            cursor = pos + 1
+
+    # 2. 对未命中的段做区间插值，并对齐到说话人行
+    if starts[0] is None:
+        starts[0] = he
+    i = 0
+    while i < n:
+        if starts[i] is not None:
+            i += 1
+            continue
+        lo = starts[i - 1]
+        j = i
+        while j < n and starts[j] is None:
+            j += 1
+        hi = starts[j] if j < n else total_lines
+        gap = j - i
+        for r in range(gap):
+            raw_pos = lo + (r + 1) * (hi - lo) // (gap + 1)
+            min_pos = (starts[i + r - 1] + 1) if (i + r - 1) >= 0 else he
+            snapped = _snap_speaker(raw_pos, min_pos, hi, full_lines)
+            starts[i + r] = max(min_pos, min(snapped, hi))
+        i = j
+
+    # 3. 连续切分：el[idx] = starts[idx + 1]，确保零丢段、零重叠
     segments, spans = [], []
     for idx, ls in enumerate(llm_segs):
-        sl, el = (idx * len(full_lines) // n,
-                  (idx + 1) * len(full_lines) // n if idx < n - 1 else len(full_lines))
-        fkw = ls.get("first_line", "")
-        if fkw and len(fkw) >= 2:
-            for j in range(max(0, sl - 30), min(len(full_lines), sl + 30)):
-                if fkw[:4] in full_lines[j]:
-                    sl = j
-                    break
+        sl = starts[idx]
+        el = starts[idx + 1] if idx < n - 1 else total_lines
+        if sl >= el:
+            continue
         segments.append({
-            "segment_index": ls.get("index", idx + 1),
-            "summary": ls.get("summary", ""),
+            "segment_index": (ls.get("index", len(segments) + 1)
+                              if isinstance(ls, dict) else len(segments) + 1),
+            "summary": ls.get("summary", "") if isinstance(ls, dict) else "",
             "text": NL.join(full_lines[sl:el]),
         })
         spans.append((sl, el))
+    for i, seg in enumerate(segments, 1):
+        seg["segment_index"] = i
     return segments, spans
 
 
@@ -162,8 +247,9 @@ SEGMENT_HEADER = ("分析播客压缩版，识别独立问答片段。新问答�
                   "输出JSON数组，每项有index,summary,first_line。只输出JSON数组。\n\n")
 
 
-def segment_transcript(api_key, base_url, model, transcript):
-    compressed = compress_transcript(transcript)
+def segment_transcript(api_key, base_url, model, transcript, compressed=None):
+    if compressed is None:
+        compressed = compress_transcript(transcript)
     prompt = SEGMENT_HEADER + compressed
     content = llm_chat(api_key, base_url, model,
                        [{"role": "user", "content": prompt}],
@@ -187,13 +273,12 @@ def _heuristic_segments(full_lines, vol):
             he = j + 1
             break
     boundaries = [he if he else 0]
-    for j in range(max(0, he), len(full_lines) - 2):
+    for j in range(max(0, he), len(full_lines)):
         line = full_lines[j].strip()
         nl = full_lines[j + 1].strip() if j + 1 < len(full_lines) else ""
-        if re.match(r"^\s*\[[^\]]*\]\s*Speaker[A-Za-z]+:", line):
+        if _SPEAKER_RE.match(line):
             c = line + " " + nl[:40]
-            if any(kw in c for kw in ["老师你好", "钱老师", "哈喽", "我的问题是",
-                                      "我想问", "你好钱", "你好老师", "连到你", "听到吗", "主持人"]):
+            if any(kw in c for kw in OPEN_KW):
                 boundaries.append(j)
     if len(boundaries) <= 1:
         boundaries = [he if he else 0, len(full_lines)]
@@ -253,11 +338,13 @@ def stage_segment(bases=None, vols=None, verbose=True):
                 pass
         transcript = tx.read_text(encoding="utf-8")
         full_lines = transcript.split(NL)
+        compressed = compress_transcript(transcript)
         if verbose:
-            print(f"[{i}/{len(txs)}] {base}: {len(compress_transcript(transcript))} turns",
-                  end="", flush=True)
+            n_turns = len(compressed.splitlines()) if compressed else 0
+            print(f"[{i}/{len(txs)}] {base}: {n_turns} turns", end="", flush=True)
         try:
-            llm_segs = segment_transcript(api_key, base_url, model, transcript)
+            llm_segs = segment_transcript(api_key, base_url, model, transcript,
+                                          compressed=compressed)
             mapped, spans = _map_llm_segments(llm_segs, full_lines)
             bounds = _opening_boundaries(full_lines)
             cb = _caller_bound_segments(full_lines, bounds, vol)
@@ -274,15 +361,13 @@ def stage_segment(bases=None, vols=None, verbose=True):
             if not segments:
                 segments = _heuristic_segments(full_lines, vol)
                 tag = "heuristic-empty"
-            with open(sp, "w", encoding="utf-8") as f:
-                json.dump(segments, f, ensure_ascii=False, indent=2)
+            atomic_write_text(sp, json.dumps(segments, ensure_ascii=False, indent=2))
             if verbose:
                 print(f" -> {len(segments)} segments ({tag})", flush=True)
             total += len(segments)
         except Exception as e:
             segments = _heuristic_segments(full_lines, vol)
-            with open(sp, "w", encoding="utf-8") as f:
-                json.dump(segments, f, ensure_ascii=False, indent=2)
+            atomic_write_text(sp, json.dumps(segments, ensure_ascii=False, indent=2))
             tag = "heuristic" if len(segments) > 0 else "single"
             if verbose:
                 print(f" -> {len(segments)} segments ({tag}: {e})", flush=True)

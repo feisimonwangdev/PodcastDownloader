@@ -17,8 +17,9 @@
     python3 pipeline.py transcribe [--vol 101]
     python3 pipeline.py transcript [--vol 101]
     python3 pipeline.py segment    [--vol 101]
-    python3 pipeline.py all        [--vol 101]   # 全流水线：读取 in/*.txt 下载 + 转录 + 稿本 + 分段
-    python3 pipeline.py sync               # 同 all，下载 in/*.txt 新链接并转录+稿本+分段（已完成自动跳过）
+    python3 pipeline.py backup     [--vol 101] [--keep-local]   # 备份本地音频到 GitHub Release 并清理本地 m4a
+    python3 pipeline.py all        [--vol 101] [--no-backup]    # 全流水线：下载 + 转录 + 稿本 + 分段 + 备份
+    python3 pipeline.py sync       [--no-backup] [--keep-local] # 同 all，下载 in/*.txt 新链接并跑全流程（幂等跳过）
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import fcntl
 import sys
 from pathlib import Path
 
+from src.audio_io import stage_backup
 from src.transcribe import stage_transcribe
 from src.transcript import stage_transcript
 from src.segment import stage_segment
@@ -68,24 +70,32 @@ def show_status():
     res_set, raw_set, tx_set = set(resources), set(raws), set(transcripts)
     pending_transcribe = res_set - raw_set
     pending_transcript = raw_set - tx_set
+    pending_backup = res_set & raw_set
     if pending_transcribe:
         print(f"  Pending transcribe ({len(pending_transcribe)}): " + ", ".join(sorted(pending_transcribe)))
     if pending_transcript:
         print(f"  Pending transcript ({len(pending_transcript)}): " + ", ".join(sorted(pending_transcript)))
-    if not pending_transcribe and not pending_transcript:
-        print("  All audio processed. Run segment next if needed.")
+    if pending_backup:
+        print(f"  Local audio awaiting backup ({len(pending_backup)}): " + ", ".join(sorted(pending_backup)))
+    if not pending_transcribe and not pending_transcript and not pending_backup:
+        print("  All audio processed and backed up. Run segment next if needed.")
 
 
-def stage_all(vols=None):
-    # 阶段 0：先读取 in/*.txt 下载新链接。
-    # 这是此前缺失的一步——旧版 `all` 只跑「转录→稿本→分段」，不读取链接，
-    # 因此 in/ 里新增的播客不会被下载与处理。修复后 `all` 才是真正的全流水线。
+def stage_all(vols=None, no_backup=False, delete_local=True):
+    # 阶段 0：先读取 in/*.txt 下载新链接（同时缓存 og:audio 直链供 ASR 直接使用）。
     run_download_phase(verbose=True)
 
     errors = 0
-    for fn, name in [(lambda: stage_transcribe(vols=vols, verbose=True), "transcribe"),
-                     (lambda: stage_transcript(vols=vols, verbose=True), "transcript"),
-                     (lambda: stage_segment(vols=vols, verbose=True), "segment")]:
+    steps = [
+        (lambda: stage_transcribe(vols=vols, verbose=True), "transcribe"),
+        (lambda: stage_transcript(vols=vols, verbose=True), "transcript"),
+        (lambda: stage_segment(vols=vols, verbose=True), "segment"),
+    ]
+    if not no_backup:
+        steps.append(
+            (lambda: stage_backup(vols=vols, delete_local=delete_local, verbose=True), "backup")
+        )
+    for fn, name in steps:
         print(f"\n{'='*40}\n  Stage: {name}\n{'='*40}")
         rc = fn()
         if rc and rc > 0:
@@ -123,8 +133,8 @@ def run_download_phase(in_dir=None, verbose=True):
     resolved = []  # (prefix, url, base|None, newly, err)
     n_cached = 0
     for i, (prefix, url, stem, ln) in enumerate(links, 1):
-        # 缓存命中：URL 此前已成功解析且音频仍在本地 -> 零网络请求直接跳过。
-        base_c = cached_base(cache, url)
+        # 缓存命中：URL 此前已成功解析且音频仍在本地（或已完成转录）-> 零网络请求直接跳过。
+        base_c = cached_base(cache, url, prefix=prefix)
         if base_c:
             resolved.append((prefix, url, base_c, False, None))
             n_cached += 1
@@ -152,17 +162,14 @@ def run_download_phase(in_dir=None, verbose=True):
     return bases, resolved, links
 
 
-def stage_sync(in_dir=None, verbose=True):
-    """读取 in/*.txt 的链接 -> 下载音频 -> 转录 -> 稿本 -> 分段。
+def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True):
+    """读取 in/*.txt 的链接 -> 下载音频 -> 转录(直链优先/OSS兜底) -> 稿本 -> 分段 -> GitHub 备份。
 
     每个阶段只对「尚未完成」的集执行（按产物文件是否存在判定），
-    因此重跑可安全续跑：已下载/转录/分段的会被跳过，缺哪补哪。
-    结束时输出总结（下载/转录/稿本/分段 各自的新增·已存在·失败计数）。
-
-    链接文件命名即系列前缀：in/Qianjing.txt -> 前缀 'Qianjing_'，
-    文件名绝不硬编码，新增系列只需在 in/ 放一个 Xxxxxx.txt。
+    因此重跑可安全续跑：已下载/转录/分段/备份的会被跳过，缺哪补哪。
+    GitHub Release 仅做归档备份，放在文本全部产出之后执行，不阻塞转录与分段。
     """
-    # ---- Phase 1: 下载音频（从 in/*.txt 读取链接并下载）----
+    # ---- Phase 1: 下载音频（从 in/*.txt 读取链接并下载，顺手记录直链供 ASR 使用）----
     bases, resolved, links = run_download_phase(in_dir, verbose)
     if not bases and not resolved:
         return 0
@@ -181,7 +188,7 @@ def stage_sync(in_dir=None, verbose=True):
 
     # ---- Phase 2-4: 转录 / 稿本 / 分段 ----
     print("\n" + "=" * 64)
-    print("  Phase: transcribe (ASR 分角色转录)")
+    print("  Phase: transcribe (ASR 分角色转录 · 直链优先 / OSS 兜底)")
     print("=" * 64)
     stage_transcribe(bases=bases, verbose=verbose)
 
@@ -194,6 +201,15 @@ def stage_sync(in_dir=None, verbose=True):
     print("  Phase: segment (QA 分段)")
     print("=" * 64)
     stage_segment(bases=bases, verbose=verbose)
+
+    # ---- Phase 5: GitHub Release 备份（仅归档，不阻塞转录/分段）----
+    bk_stats = {"new": 0, "exist": 0, "failed": 0, "deleted": 0}
+    if not no_backup:
+        print("\n" + "=" * 64)
+        print("  Phase: backup (GitHub Release 音频归档备份)")
+        print("=" * 64)
+        stage_backup(bases=bases, delete_local=delete_local,
+                     verbose=verbose, stats_out=bk_stats)
 
     # ---- 总结 ----
     print("\n" + "=" * 64)
@@ -211,15 +227,27 @@ def stage_sync(in_dir=None, verbose=True):
     sg_new = sum(1 for b in bases if (not pre[b][2]) and seg_ok(b))
     sg_exist = sum(1 for b in bases if pre[b][2])
     sg_fail = sum(1 for b in bases if (not pre[b][2]) and not seg_ok(b))
+    bk_fail = bk_stats["failed"]
 
     print(f"  链接总数            : {len(links)}")
     print(f"  音频  下载 {dl_new} / 已存在 {dl_exist} / 失败 {dl_fail}")
     print(f"  转录  新增 {tr_new} / 已存在 {tr_exist} / 失败 {tr_fail}")
     print(f"  稿本  新增 {tx_new} / 已存在 {tx_exist} / 失败 {tx_fail}")
     print(f"  分段  新增 {sg_new} / 已存在 {sg_exist} / 失败 {sg_fail}")
+    if no_backup:
+        print("  备份  (已跳过 --no-backup)")
+    else:
+        print(
+            f"  备份  新增 {bk_stats['new']} / 已存在 {bk_stats['exist']} / "
+            f"失败 {bk_fail} / 清理本地 {bk_stats['deleted']}"
+        )
     if dl_fail or tr_fail or tx_fail or sg_fail:
         print("  ⚠ 存在失败项，重新运行 `python3 pipeline.py sync` 可续跑"
               "（已完成的会自动跳过）。")
+        return 1
+    if bk_fail:
+        print("  ✓ 转录/稿本/分段已全部完成；⚠ 部分音频备份失败，可运行 `python3 pipeline.py backup` 补传。")
+        return 1
     else:
         print("  ✓ 全部完成。")
     return 0
@@ -229,14 +257,24 @@ def main():
     parser = argparse.ArgumentParser(
         description="PodcastDownloader Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Stages: status, transcribe, transcript, segment, all, sync",
+        epilog="Stages: status, transcribe, transcript, segment, backup, all, sync",
     )
     parser.add_argument("stage", nargs="?", default="status",
-                        choices=["status", "transcribe", "transcript", "segment", "all", "sync"])
+                        choices=["status", "transcribe", "transcript", "segment", "backup", "all", "sync"])
     parser.add_argument("--vol", help="处理单集（如 101）")
     parser.add_argument("--in-dir", help="链接目录（默认 in/）")
+    parser.add_argument("--no-backup", action="store_true",
+                        help="sync/all 时跳过末尾的 GitHub Release 音频备份")
+    parser.add_argument("--keep-local", action="store_true",
+                        help="备份到 GitHub Release 成功后仍保留本地 resources/*.m4a")
     args = parser.parse_args()
     vols = [args.vol] if args.vol else None
+    delete_local = not args.keep_local
+
+    # status 为只读查询，无需抢独占锁（运行 sync/all 期间也可随时查看进度）
+    if args.stage == "status":
+        show_status()
+        return 0
 
     # 单实例锁：防止看护/手动任务并发，导致同一集重复提交 ASR
     lock_path = PROJECT_ROOT / ".pipeline.lock"
@@ -249,12 +287,13 @@ def main():
         return 3
 
     stages = {
-        "status": show_status,
         "transcribe": lambda: stage_transcribe(vols=vols, verbose=True),
         "transcript": lambda: stage_transcript(vols=vols, verbose=True),
         "segment": lambda: stage_segment(vols=vols, verbose=True),
-        "all": lambda: stage_all(vols),
-        "sync": lambda: stage_sync(in_dir=args.in_dir, verbose=True),
+        "backup": lambda: stage_backup(vols=vols, delete_local=delete_local, verbose=True),
+        "all": lambda: stage_all(vols, no_backup=args.no_backup, delete_local=delete_local),
+        "sync": lambda: stage_sync(in_dir=args.in_dir, verbose=True,
+                                   no_backup=args.no_backup, delete_local=delete_local),
     }
     try:
         return stages[args.stage]()

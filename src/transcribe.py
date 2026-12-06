@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""功能 A（转录 · 第 1 段）：本地 m4a -> ASR(paraformer-v2) -> raw JSON。
+"""功能 A（转录 · 第 1 段）：小宇宙直链 / 阿里云临时 OSS -> ASR(paraformer-v2) -> raw JSON。
 
 核心流程：
-    - 读取 resources/<前缀>/ 的 m4a，由 audio_io 转码为 mp3 并上传到
-      GitHub Release（默认 feisimonwangdev/PodcastDownloader，可用
-      .env 的 GITHUB_REPO 覆盖），得到公开下载 URL 供 paraformer-v2 拉取。
-    - 输出文件名前缀从 m4a 文件名派生（base），不再硬编码任何播客名。
+    - 优先读取 state/audio_urls.json 中记录的小宇宙 og:audio 直链，直接提交给
+      阿里云 paraformer-v2 转录（零上传等待，不再依赖 GitHub Release）。
+    - 若无直链（如本地已有 resources/<前缀>/*.m4a）或直链转录失败，自动回退为
+      ffmpeg 16kHz 单声道 mp3 -> DashScope 临时 OSS（oss://，几秒完成）-> ASR。
+    - 输出文件名前缀从 base 派生，绝不硬编码任何播客名。
 输出：out/<前缀>/<base>_Transcription.raw.json
 """
 
@@ -14,46 +15,67 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from src.utils import (
     OUT_DIR, load_dotenv, resource_targets, series_out_dir, series_resources_dir,
+    atomic_write_text, parse_base,
 )
-from src.audio_io import prepare_public_audio, DEFAULT_REPO
+from src.audio_io import prepare_oss_audio
+from src.download import load_audio_urls, save_audio_urls
 
 MODELS = ["paraformer-v2", "paraformer-8k-v2", "paraformer-realtime-v2"]
 HOSTS = [
     ("ws", "llm-tvey7rva6yydj3qy.cn-beijing.maas.aliyuncs.com"),
     ("std", "dashscope.aliyuncs.com"),
 ]
+DEFAULT_CONCURRENCY = 3
+POLL_INTERVAL_SEC = 15
+TASK_TIMEOUT_SEC = 7200
 
 STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 ASR_TASKS_FILE = STATE_DIR / "asr_tasks.json"
 
 
+def _resolve_hosts(env: dict) -> list:
+    """优先使用 .env 的 AUDIO_DASHSCOPE_URL，再回退到内置 HOSTS（去重）。"""
+    out = []
+    custom = (env.get("AUDIO_DASHSCOPE_URL") or "").strip()
+    if custom:
+        parsed = urlparse(custom if "://" in custom else "https://" + custom)
+        if parsed.netloc:
+            out.append(("env", parsed.netloc))
+    for name, host in HOSTS:
+        if all(h != host for _, h in out):
+            out.append((name, host))
+    return out
+
+
 def _load_pending() -> dict:
     """读取 pending ASR 任务（base -> {task_id, host, model}）。"""
     try:
-        return json.loads(ASR_TASKS_FILE.read_text(encoding="utf-8"))
+        data = json.loads(ASR_TASKS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
 def _save_pending(pending: dict) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    ASR_TASKS_FILE.write_text(
-        json.dumps(pending, ensure_ascii=False, indent=2), encoding="utf-8"
+    atomic_write_text(
+        ASR_TASKS_FILE,
+        json.dumps(pending, ensure_ascii=False, indent=2),
     )
 
 
 def _write_raw(data, prefix, vol, base):
-    """补元数据并写 raw JSON，返回路径。"""
+    """补元数据并原子写 raw JSON，返回路径。"""
     data["episode"] = f"Vol.{vol}"
     data["source"] = f"{base}.m4a"
     data["podcast"] = prefix
     raw_path = _raw_path(base)
-    raw_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    atomic_write_text(
+        raw_path,
+        json.dumps(data, ensure_ascii=False, indent=2),
     )
     return raw_path
 
@@ -62,8 +84,13 @@ def _raw_path(base: str) -> Path:
     return series_out_dir(base) / (base + "_Transcription.raw.json")
 
 
-def _submit_one(api_key, file_url, model):
-    """提交单个 (model, host) 尝试，返回 task_id 或 None。"""
+def _raw_ready(base: str) -> bool:
+    p = _raw_path(base)
+    return p.exists() and p.stat().st_size > 20
+
+
+def _submit_one(api_key, file_url, model, hosts=None):
+    """提交单个 (model, host) 尝试，返回 (task_id, host) 或 (None, None)。"""
     body = {
         "model": model,
         "input": {"file_urls": [file_url]},
@@ -73,17 +100,22 @@ def _submit_one(api_key, file_url, model):
             "diarization_enabled": True,
         },
     }
-    for _ht, host in HOSTS:
+    is_oss = str(file_url).startswith("oss://")
+    for _ht, host in (hosts or HOSTS):
         try:
-            r = subprocess.run(
-                ["curl", "-s", "-L", "--max-time", "30",
-                 "-H", "Content-Type: application/json",
-                 "-H", f"Authorization: Bearer {api_key}",
-                 "-H", "X-DashScope-Async: enable",
-                 "-d", json.dumps(body),
-                 f"https://{host}/api/v1/services/audio/asr/transcription"],
-                capture_output=True, text=True, timeout=60,
-            )
+            cmd = [
+                "curl", "-s", "-L", "--max-time", "30",
+                "-H", "Content-Type: application/json",
+                "-H", f"Authorization: Bearer {api_key}",
+                "-H", "X-DashScope-Async: enable",
+            ]
+            if is_oss:
+                cmd += ["-H", "X-DashScope-OssResourceResolve: enable"]
+            cmd += [
+                "-d", json.dumps(body),
+                f"https://{host}/api/v1/services/audio/asr/transcription",
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             try:
                 resp = json.loads(r.stdout)
             except Exception:
@@ -95,35 +127,89 @@ def _submit_one(api_key, file_url, model):
     return None, None
 
 
-def _poll_one(api_key, task_id, host, timeout_sec=7200):
-    """轮询任务，返回 (data, status)。status: SUCCEEDED / FAILED / TIMEOUT。"""
-    start = time.time()
-    while (time.time() - start) < timeout_sec:
-        time.sleep(15)
+def _submit_via_oss(api_key, m4a: Path, base: str, vol: str, cand_models, hosts, verbose=True):
+    """回退通道：本地 m4a 转码 mp3 -> 上传阿里云临时 OSS -> 提交 ASR。"""
+    if not m4a.exists():
+        if verbose:
+            print(f"Vol.{vol}: 本地资源缺失 {m4a.name}，无法走阿里云临时 OSS 回退")
+        return None, None, None
+    for _ht, host in hosts:
+        for m in cand_models:
+            try:
+                if verbose:
+                    print(f"Vol.{vol}: 转码并上传到阿里云临时 OSS (model={m}, host={host}) ...")
+                oss_url = prepare_oss_audio(m4a, api_key=api_key, host=host, model=m, base=base)
+            except Exception as e:
+                if verbose:
+                    print(f"Vol.{vol}: 阿里云临时 OSS 上传失败 ({m}@{host}): {e}")
+                continue
+            task_id, used_host = _submit_one(api_key, oss_url, m, hosts=[("oss", host)])
+            if task_id:
+                return task_id, used_host, m
+    return None, None, None
+
+
+def _fetch_transcription_json(url: str, attempts: int = 3):
+    """下载转写结果 JSON（带瞬时错误重试），失败返回 None。"""
+    for att in range(1, attempts + 1):
+        try:
+            r = subprocess.run(
+                ["curl", "-fsSL", "--max-time", "60", url],
+                capture_output=True, text=True, timeout=90,
+            )
+            if r.returncode != 0:
+                raise RuntimeError((r.stderr or f"curl exit {r.returncode}").strip()[:160])
+            return json.loads(r.stdout)
+        except Exception as e:
+            if att < attempts:
+                time.sleep(2 * att)
+            else:
+                print(f"    [WARN] 拉取转写结果失败（下轮重试）: {e}")
+    return None
+
+
+def _query_task(api_key, task_id, host):
+    """单次非阻塞查询任务状态，返回 (status, data)。
+
+    status: SUCCEEDED / FAILED / RUNNING（瞬时网络或下载异常返回 RUNNING，不打崩批处理）。
+    """
+    try:
         r = subprocess.run(
             ["curl", "-s", "-L", "--max-time", "30",
              "-H", f"Authorization: Bearer {api_key}",
              f"https://{host}/api/v1/tasks/{task_id}"],
             capture_output=True, text=True, timeout=60,
         )
-        try:
-            resp = json.loads(r.stdout)
-        except Exception:
-            continue
-        st = resp.get("output", {}).get("task_status", "?")
-        if st == "SUCCEEDED":
-            results = resp["output"].get("results", [])
-            succ = [x for x in results if x.get("subtask_status") == "SUCCEEDED"]
-            if not succ:
-                print(f"    [WARN] 任务成功但无成功子结果: {json.dumps(resp.get('output', {}), ensure_ascii=False)[:400]}")
-                return None, "FAILED"
-            d = subprocess.run(
-                ["curl", "-s", "-L", "--max-time", "60", succ[0]["transcription_url"]],
-                capture_output=True, text=True, timeout=90,
-            ).stdout
-            return json.loads(d), "SUCCEEDED"
-        if st in ("FAILED", "CANCELED"):
-            print(f"    [ASR 任务 {st}] 详情: {json.dumps(resp.get('output', {}), ensure_ascii=False)[:600]}")
+        resp = json.loads(r.stdout)
+    except Exception:
+        return "RUNNING", None
+
+    st = resp.get("output", {}).get("task_status", "?")
+    if st == "SUCCEEDED":
+        results = resp["output"].get("results", [])
+        succ = [x for x in results if x.get("subtask_status") == "SUCCEEDED"]
+        if not succ:
+            print(f"    [WARN] 任务成功但无成功子结果: {json.dumps(resp.get('output', {}), ensure_ascii=False)[:400]}")
+            return "FAILED", None
+        data = _fetch_transcription_json(succ[0]["transcription_url"])
+        if data is None:
+            return "RUNNING", None
+        return "SUCCEEDED", data
+    if st in ("FAILED", "CANCELED"):
+        print(f"    [ASR 任务 {st}] 详情: {json.dumps(resp.get('output', {}), ensure_ascii=False)[:600]}")
+        return "FAILED", None
+    return "RUNNING", None
+
+
+def _poll_one(api_key, task_id, host, timeout_sec=TASK_TIMEOUT_SEC):
+    """轮询单任务，返回 (data, status)。status: SUCCEEDED / FAILED / TIMEOUT。"""
+    start = time.time()
+    while (time.time() - start) < timeout_sec:
+        time.sleep(POLL_INTERVAL_SEC)
+        status, data = _query_task(api_key, task_id, host)
+        if status == "SUCCEEDED":
+            return data, "SUCCEEDED"
+        if status == "FAILED":
             return None, "FAILED"
     return None, "TIMEOUT"
 
@@ -135,107 +221,198 @@ def stage_transcribe(bases=None, vols=None, verbose=True):
         print("[ERROR] 缺少 AUDIO_API_KEY")
         return 1
     model = env.get("AUDIO_MODEL", "paraformer-v2")
-    repo = env.get("GITHUB_REPO", DEFAULT_REPO)
-    token = env.get("GITHUB_TOKEN") or None
+    hosts = _resolve_hosts(env)
+    try:
+        max_concurrent = max(1, int(env.get("ASR_CONCURRENCY") or DEFAULT_CONCURRENCY))
+    except ValueError:
+        max_concurrent = DEFAULT_CONCURRENCY
 
+    # 清理已落盘完成但残留在 state/asr_tasks.json 与 state/audio_urls.json 的历史条目
+    pending = _load_pending()
+    stale = [b for b in list(pending) if _raw_ready(b)]
+    if stale:
+        for b in stale:
+            pending.pop(b, None)
+        _save_pending(pending)
+
+    audio_urls = load_audio_urls()
+    stale_urls = [b for b in list(audio_urls) if _raw_ready(b)]
+    if stale_urls:
+        for b in stale_urls:
+            audio_urls.pop(b, None)
+        save_audio_urls(audio_urls)
+
+    res_targets = resource_targets()
     if bases is not None:
         want = set(bases)
-        # 与默认分支一致：已转录（raw 存在）的集也跳过，满足「已转录不再转录」
-        targets = [(p, v, b) for (p, v, b) in resource_targets()
-                   if b in want and not _raw_path(b).exists()]
+        # 与默认分支一致：已转录（raw 存在）的集跳过，满足「已转录不再转录」
+        targets = [(p, v, b) for (p, v, b) in res_targets
+                   if b in want and not _raw_ready(b)]
+        seen = {b for (_, _, b) in targets}
+        # 若仅有直链缓存而无本地 m4a，也允许直接通过直链转录
+        for b in sorted(want - seen):
+            if not _raw_ready(b) and (b in audio_urls or b in pending):
+                p, v = parse_base(b)
+                targets.append((p, v, b))
     elif vols is None:
-        targets = [(p, v, b) for (p, v, b) in resource_targets()
-                   if not _raw_path(b).exists()]
+        targets = [(p, v, b) for (p, v, b) in res_targets
+                   if not _raw_ready(b)]
     else:
         want = {str(x) for x in vols}
         # 与默认分支一致：已转录（raw 存在）的集跳过，避免 --vol 重复提交 ASR
-        targets = [(p, v, b) for (p, v, b) in resource_targets()
-                   if v in want and not _raw_path(b).exists()]
+        targets = [(p, v, b) for (p, v, b) in res_targets
+                   if v in want and not _raw_ready(b)]
 
     if not targets:
         if verbose:
             print("无待转录 episode（已全部完成或不在 resources/ 中）")
         return 0
 
-    pending = _load_pending()
-    resumed = [b for b in pending if not _raw_path(b).exists()]
+    cand_models = []
+    for m in (model,) + tuple(MODELS):
+        if m and m not in cand_models:
+            cand_models.append(m)
+
+    # 已有 pending 任务的集优先续跑，避免重复等待新上传
+    targets.sort(key=lambda t: (0 if t[2] in pending else 1, t[2]))
+    resumed = [b for (_, _, b) in targets if b in pending]
     if verbose and resumed:
         print(f"发现 {len(resumed)} 个未完成的 ASR 任务，将直接续跑: {', '.join(resumed)}")
-
     if verbose:
-        print(f"提交 {len(targets)} 个 episode ...")
-    done, failed = 0, 0
-    for prefix, vol, base in targets:
-        m4a = series_resources_dir(base) / (base + ".m4a")
-        if not m4a.exists():
-            if verbose:
-                print(f"Vol.{vol}: 资源缺失 {m4a.name}")
-            failed += 1
-            continue
+        print(f"待转录 {len(targets)} 个 episode（最大并发 {max_concurrent}）...")
 
-        temp = None
-        pend = pending.get(base)
-        if pend:
-            # 断点续跑：任务已提交过，直接轮询，不重复上传/提交
-            task_id, host = pend["task_id"], pend["host"]
-            if verbose:
-                print(f"Vol.{vol}: 续跑已有任务 task_id={task_id} host={host}")
-        else:
-            if verbose:
-                print(f"Vol.{vol}: 准备音频并上传到 GitHub Release ...")
-            try:
-                url, temp = prepare_public_audio(m4a, repo=repo, base=base, token=token)
-            except Exception as e:
+    queue = list(targets)
+    active = {}  # base -> {prefix, vol, task_id, host, source, started_at, last_polled_at}
+    direct_failed = set()
+    done, failed = 0, 0
+
+    while queue or active:
+        # 1. 填满并发槽位（续跑已有任务 / 优先直链提交 / 失败或无直链走阿里云临时 OSS）
+        while queue and len(active) < max_concurrent:
+            prefix, vol, base = queue.pop(0)
+            m4a = series_resources_dir(base) / (base + ".m4a")
+            pend = pending.get(base)
+            if pend:
+                task_id, host = pend["task_id"], pend["host"]
+                source = pend.get("source", "oss")
                 if verbose:
-                    print(f"Vol.{vol}: 音频准备失败 {e}")
-                failed += 1
+                    print(f"Vol.{vol}: 续跑已有任务 task_id={task_id} host={host} ({source})")
+                active[base] = {
+                    "prefix": prefix, "vol": vol,
+                    "task_id": task_id, "host": host, "source": source,
+                    "started_at": time.time(), "last_polled_at": 0.0,
+                }
                 continue
 
-            task_id, host = None, None
-            for m in (model,) + tuple(MODELS):
-                task_id, host = _submit_one(api_key, url, m)
-                if task_id:
+            task_id, host, used_model, source = None, None, None, None
+            direct_url = None if base in direct_failed else audio_urls.get(base)
+            if direct_url:
+                if verbose:
+                    print(f"Vol.{vol}: 使用小宇宙直链直接提交 ASR ...")
+                for m in cand_models:
+                    task_id, host = _submit_one(api_key, direct_url, m, hosts=hosts)
+                    if task_id:
+                        used_model = m
+                        source = "direct"
+                        if verbose:
+                            print(f"Vol.{vol}: 直链提交成功 task_id={task_id} model={m} host={host}")
+                        break
+                if not task_id:
+                    direct_failed.add(base)
                     if verbose:
-                        print(f"Vol.{vol}: 提交成功 task_id={task_id} model={m} host={host}")
-                    break
+                        print(f"Vol.{vol}: 直链提交失败，自动回退阿里云临时 OSS ...")
+
+            if not task_id:
+                task_id, host, used_model = _submit_via_oss(
+                    api_key, m4a, base, vol, cand_models, hosts, verbose=verbose
+                )
+                if task_id:
+                    source = "oss"
+                    if verbose:
+                        print(f"Vol.{vol}: OSS 提交成功 task_id={task_id} model={used_model} host={host}")
+
             if not task_id:
                 if verbose:
                     print(f"Vol.{vol}: 提交失败")
                 failed += 1
                 continue
-            # 提交成功后立即落盘，进程被杀也能续跑
-            pending[base] = {"task_id": task_id, "host": host, "model": model}
-            _save_pending(pending)
 
-        data, status = _poll_one(api_key, task_id, host)
-        if status == "TIMEOUT":
-            # 任务仍在远端跑，保留 pending，下次 sync 自动续上
-            if verbose:
-                print(f"Vol.{vol}: 轮询超时，任务仍在远端执行，已保留 task_id 供下次续跑")
-            failed += 1
-            continue
-        if status == "FAILED" or data is None:
-            # 终态失败：清除 pending，下次重新提交
+            # 提交成功后立即原子落盘，进程被杀也能续跑
+            pending[base] = {
+                "task_id": task_id, "host": host,
+                "model": used_model, "source": source,
+            }
+            _save_pending(pending)
+            now = time.time()
+            active[base] = {
+                "prefix": prefix, "vol": vol,
+                "task_id": task_id, "host": host, "source": source,
+                "started_at": now, "last_polled_at": now,
+            }
+
+        if not active:
+            break
+
+        # 2. 按每任务最小轮询间隔 sleep，避免空转或提前高频请求
+        now = time.time()
+        wait = min(
+            max(0.0, POLL_INTERVAL_SEC - (now - info["last_polled_at"]))
+            for info in active.values()
+        )
+        if wait > 0:
+            time.sleep(wait)
+
+        now = time.time()
+        for base in list(active):
+            info = active[base]
+            vol = info["vol"]
+            if (now - info["started_at"]) >= TASK_TIMEOUT_SEC:
+                # 任务仍在远端跑，保留 pending，下次 sync 自动续上
+                if verbose:
+                    print(f"Vol.{vol}: 轮询超时，任务仍在远端执行，已保留 task_id 供下次续跑")
+                active.pop(base, None)
+                failed += 1
+                continue
+
+            if info["last_polled_at"] > 0 and (now - info["last_polled_at"]) < (POLL_INTERVAL_SEC - 0.1):
+                continue
+
+            info["last_polled_at"] = time.time()
+            status, data = _query_task(api_key, info["task_id"], info["host"])
+            if status == "RUNNING":
+                continue
+            if status == "FAILED" or data is None:
+                pending.pop(base, None)
+                _save_pending(pending)
+                active.pop(base, None)
+                if info.get("source") == "direct" and base not in direct_failed:
+                    direct_failed.add(base)
+                    if base in audio_urls:
+                        audio_urls.pop(base, None)
+                        save_audio_urls(audio_urls)
+                    m4a = series_resources_dir(base) / (base + ".m4a")
+                    if m4a.exists():
+                        if verbose:
+                            print(f"Vol.{vol}: 直链转录失败，自动回退本地转码 + 阿里云临时 OSS 重试 ...")
+                        queue.insert(0, (info["prefix"], vol, base))
+                        continue
+                if verbose:
+                    print(f"Vol.{vol}: 任务失败，已清除 pending 记录")
+                failed += 1
+                continue
+
+            raw_path = _write_raw(data, info["prefix"], vol, base)
             pending.pop(base, None)
             _save_pending(pending)
+            if base in audio_urls:
+                audio_urls.pop(base, None)
+                save_audio_urls(audio_urls)
+            active.pop(base, None)
             if verbose:
-                print(f"Vol.{vol}: 任务失败，已清除 pending 记录")
-            failed += 1
-            continue
-
-        raw_path = _write_raw(data, prefix, vol, base)
-        pending.pop(base, None)
-        _save_pending(pending)
-        if verbose:
-            n = len(data["transcripts"][0]["sentences"])
-            print(f"Vol.{vol}: 转录完成 {n} 句 -> {raw_path.name}")
-        done += 1
-
-        if temp is not None and temp.exists():
-            try:
-                temp.unlink()
-            except Exception:
-                pass
+                n = sum(len(t.get("sentences") or [])
+                        for t in (data.get("transcripts") or []))
+                print(f"Vol.{vol}: 转录完成 {n} 句 -> {raw_path.name}")
+            done += 1
 
     if verbose:
         print(f"\n转录阶段完成: 成功 {done} / 失败 {failed} / 共计 {len(targets)}")
