@@ -33,8 +33,15 @@ DEFAULT_CONCURRENCY = 3
 POLL_INTERVAL_SEC = 15
 TASK_TIMEOUT_SEC = 7200
 
+# ASR 提交熔断保护（防止外部看护/定时脚本在失败时无限循环重提导致高额计费）
+ASR_MAX_PER_EPISODE_24H = 3
+ASR_MAX_GLOBAL_1H = 15
+ASR_EPISODE_WINDOW_SEC = 86400
+ASR_GLOBAL_WINDOW_SEC = 3600
+
 STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 ASR_TASKS_FILE = STATE_DIR / "asr_tasks.json"
+ASR_GUARD_FILE = STATE_DIR / "asr_guard.json"
 
 
 def _resolve_hosts(env: dict) -> list:
@@ -65,6 +72,81 @@ def _save_pending(pending: dict) -> None:
         ASR_TASKS_FILE,
         json.dumps(pending, ensure_ascii=False, indent=2),
     )
+
+
+def _load_guard_history(now: float = None) -> list:
+    """读取 state/asr_guard.json 并过滤掉超过窗口期的旧记录。"""
+    now = time.time() if now is None else now
+    keep_sec = max(ASR_EPISODE_WINDOW_SEC, ASR_GLOBAL_WINDOW_SEC)
+    try:
+        data = json.loads(ASR_GUARD_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            return []
+        return [
+            r for r in data
+            if isinstance(r, dict)
+            and isinstance(r.get("ts"), (int, float))
+            and (now - r["ts"]) < keep_sec
+        ]
+    except Exception:
+        return []
+
+
+def _save_guard_history(history: list, now: float = None) -> None:
+    now = time.time() if now is None else now
+    keep_sec = max(ASR_EPISODE_WINDOW_SEC, ASR_GLOBAL_WINDOW_SEC)
+    pruned = [r for r in history if (now - r["ts"]) < keep_sec]
+    atomic_write_text(
+        ASR_GUARD_FILE,
+        json.dumps(pruned, ensure_ascii=False, indent=2),
+    )
+
+
+def _record_asr_submit(history: list, base: str, model: str,
+                       source: str, task_id: str, now: float = None) -> None:
+    """每次成功提交 ASR 拿到 task_id 后立即原子记账，防止进程中断漏计。"""
+    ts = time.time() if now is None else now
+    history.append({
+        "ts": round(ts, 3),
+        "base": base,
+        "model": model,
+        "source": source,
+        "task_id": task_id,
+    })
+    _save_guard_history(history, now=ts)
+
+
+def _check_asr_guard(history: list, base: str, max_per_ep: int,
+                     max_global: int, now: float = None):
+    """检查本次提交是否触发熔断，返回 (code, msg)。code: None / 'episode' / 'global'。"""
+    now = time.time() if now is None else now
+    ep_cnt = sum(
+        1 for r in history
+        if r.get("base") == base and (now - r["ts"]) < ASR_EPISODE_WINDOW_SEC
+    )
+    if ep_cnt >= max_per_ep:
+        return (
+            "episode",
+            f"24 小时内已提交 {ep_cnt}/{max_per_ep} 次，触发单集熔断"
+            f"（防重复计费；如需人工强制重跑请加 --ignore-asr-limit）",
+        )
+    glob_cnt = sum(1 for r in history if (now - r["ts"]) < ASR_GLOBAL_WINDOW_SEC)
+    if glob_cnt >= max_global:
+        return (
+            "global",
+            f"过去 1 小时全库已累计提交 {glob_cnt}/{max_global} 次，触发全局熔断"
+            f"（防异常循环；如需人工强制放行请加 --ignore-asr-limit）",
+        )
+    return None, ""
+
+
+def get_asr_guard_stats(now: float = None):
+    """返回 (过去 1 小时提交次数, 过去 24 小时提交次数)，供 status 展示。"""
+    now = time.time() if now is None else now
+    history = _load_guard_history(now=now)
+    c1h = sum(1 for r in history if (now - r["ts"]) < ASR_GLOBAL_WINDOW_SEC)
+    c24h = sum(1 for r in history if (now - r["ts"]) < ASR_EPISODE_WINDOW_SEC)
+    return c1h, c24h
 
 
 def _write_raw(data, prefix, vol, base):
@@ -214,7 +296,7 @@ def _poll_one(api_key, task_id, host, timeout_sec=TASK_TIMEOUT_SEC):
     return None, "TIMEOUT"
 
 
-def stage_transcribe(bases=None, vols=None, verbose=True):
+def stage_transcribe(bases=None, vols=None, verbose=True, ignore_asr_limit=False):
     env = load_dotenv()
     api_key = env.get("AUDIO_API_KEY")
     if not api_key:
@@ -226,6 +308,16 @@ def stage_transcribe(bases=None, vols=None, verbose=True):
         max_concurrent = max(1, int(env.get("ASR_CONCURRENCY") or DEFAULT_CONCURRENCY))
     except ValueError:
         max_concurrent = DEFAULT_CONCURRENCY
+    try:
+        max_per_ep = max(1, int(env.get("ASR_MAX_PER_EPISODE_24H") or ASR_MAX_PER_EPISODE_24H))
+    except ValueError:
+        max_per_ep = ASR_MAX_PER_EPISODE_24H
+    try:
+        max_global = max(1, int(env.get("ASR_MAX_GLOBAL_1H") or ASR_MAX_GLOBAL_1H))
+    except ValueError:
+        max_global = ASR_MAX_GLOBAL_1H
+
+    guard_history = _load_guard_history()
 
     # 清理已落盘完成但残留在 state/asr_tasks.json 与 state/audio_urls.json 的历史条目
     pending = _load_pending()
@@ -304,6 +396,23 @@ def stage_transcribe(bases=None, vols=None, verbose=True):
                 }
                 continue
 
+            # 提交前先过熔断器（续跑已有 task_id 不计入新提交，不受熔断拦截）
+            if not ignore_asr_limit:
+                guard_code, guard_msg = _check_asr_guard(
+                    guard_history, base, max_per_ep, max_global
+                )
+                if guard_code == "episode":
+                    if verbose:
+                        print(f"[ASR 熔断] Vol.{vol}: {guard_msg}")
+                    failed += 1
+                    continue
+                if guard_code == "global":
+                    if verbose:
+                        print(f"[ASR 全局熔断] Vol.{vol}: {guard_msg}")
+                    failed += 1 + len(queue)
+                    queue.clear()
+                    break
+
             task_id, host, used_model, source = None, None, None, None
             direct_url = None if base in direct_failed else audio_urls.get(base)
             if direct_url:
@@ -337,7 +446,8 @@ def stage_transcribe(bases=None, vols=None, verbose=True):
                 failed += 1
                 continue
 
-            # 提交成功后立即原子落盘，进程被杀也能续跑
+            # 提交成功后立即原子记账 + 落盘 pending（进程被杀也能统计与续跑）
+            _record_asr_submit(guard_history, base, used_model, source, task_id)
             pending[base] = {
                 "task_id": task_id, "host": host,
                 "model": used_model, "source": source,

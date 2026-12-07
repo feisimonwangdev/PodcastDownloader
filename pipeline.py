@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 
 from src.audio_io import stage_backup
-from src.transcribe import stage_transcribe
+from src.transcribe import stage_transcribe, get_asr_guard_stats
 from src.transcript import stage_transcript
 from src.segment import stage_segment
 from src.utils import (
@@ -65,6 +65,9 @@ def show_status():
     print(f"  QA Segments      : {segments}")
     print(f"  ASR Model        : {env.get('AUDIO_MODEL', '?')}")
     print(f"  LLM Model        : {env.get('LLM_MODEL', '?')}")
+    c1h, c24h = get_asr_guard_stats()
+    if c24h:
+        print(f"  ASR Guard Usage  : {c1h} (1h) / {c24h} (24h)")
     print()
 
     res_set, raw_set, tx_set = set(resources), set(raws), set(transcripts)
@@ -81,13 +84,13 @@ def show_status():
         print("  All audio processed and backed up. Run segment next if needed.")
 
 
-def stage_all(vols=None, no_backup=False, delete_local=True):
+def stage_all(vols=None, no_backup=False, delete_local=True, ignore_asr_limit=False):
     # 阶段 0：先读取 in/*.txt 下载新链接（同时缓存 og:audio 直链供 ASR 直接使用）。
     run_download_phase(verbose=True)
 
     errors = 0
     steps = [
-        (lambda: stage_transcribe(vols=vols, verbose=True), "transcribe"),
+        (lambda: stage_transcribe(vols=vols, verbose=True, ignore_asr_limit=ignore_asr_limit), "transcribe"),
         (lambda: stage_transcript(vols=vols, verbose=True), "transcript"),
         (lambda: stage_segment(vols=vols, verbose=True), "segment"),
     ]
@@ -162,7 +165,7 @@ def run_download_phase(in_dir=None, verbose=True):
     return bases, resolved, links
 
 
-def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True):
+def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True, ignore_asr_limit=False):
     """读取 in/*.txt 的链接 -> 下载音频 -> 转录(直链优先/OSS兜底) -> 稿本 -> 分段 -> GitHub 备份。
 
     每个阶段只对「尚未完成」的集执行（按产物文件是否存在判定），
@@ -190,7 +193,7 @@ def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True):
     print("\n" + "=" * 64)
     print("  Phase: transcribe (ASR 分角色转录 · 直链优先 / OSS 兜底)")
     print("=" * 64)
-    stage_transcribe(bases=bases, verbose=verbose)
+    stage_transcribe(bases=bases, verbose=verbose, ignore_asr_limit=ignore_asr_limit)
 
     print("\n" + "=" * 64)
     print("  Phase: transcript (生成可读稿)")
@@ -267,6 +270,8 @@ def main():
                         help="sync/all 时跳过末尾的 GitHub Release 音频备份")
     parser.add_argument("--keep-local", action="store_true",
                         help="备份到 GitHub Release 成功后仍保留本地 resources/*.m4a")
+    parser.add_argument("--ignore-asr-limit", action="store_true",
+                        help="人工覆盖 ASR 提交频率熔断保护（默认单集 24h<=3 次、全局 1h<=15 次）")
     args = parser.parse_args()
     vols = [args.vol] if args.vol else None
     delete_local = not args.keep_local
@@ -287,13 +292,16 @@ def main():
         return 3
 
     stages = {
-        "transcribe": lambda: stage_transcribe(vols=vols, verbose=True),
+        "transcribe": lambda: stage_transcribe(vols=vols, verbose=True,
+                                               ignore_asr_limit=args.ignore_asr_limit),
         "transcript": lambda: stage_transcript(vols=vols, verbose=True),
         "segment": lambda: stage_segment(vols=vols, verbose=True),
         "backup": lambda: stage_backup(vols=vols, delete_local=delete_local, verbose=True),
-        "all": lambda: stage_all(vols, no_backup=args.no_backup, delete_local=delete_local),
+        "all": lambda: stage_all(vols, no_backup=args.no_backup, delete_local=delete_local,
+                                 ignore_asr_limit=args.ignore_asr_limit),
         "sync": lambda: stage_sync(in_dir=args.in_dir, verbose=True,
-                                   no_backup=args.no_backup, delete_local=delete_local),
+                                   no_backup=args.no_backup, delete_local=delete_local,
+                                   ignore_asr_limit=args.ignore_asr_limit),
     }
     try:
         return stages[args.stage]()
