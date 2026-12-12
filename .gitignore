@@ -20,6 +20,3 @@ state/
 # ---- Local agent & project memory (not for public repo) ----
 .workbuddy/
 .pipeline.lock
-
-# ---- Pipeline artifacts (regenerable, keep out of git) ----
-out/
