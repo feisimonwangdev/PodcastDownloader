@@ -6,7 +6,8 @@
     - 读取 resources/<前缀>/ 中已下载的音频（命名 <前缀>_Vol.<号>.m4a）
     - 功能 A（transcribe + transcript）：AUDIO LLM 分角色转录 -> out/
     - 功能 B（segment）：LLM 将 transcript 切分为问答片段 -> out/<前缀>/
-    - 功能 C（sync）：从 in/*.txt 读取播客链接 -> 下载音频 -> 转录 -> 稿本 -> 分段
+    - 功能 C（sync）：从 in/*.txt 读取播客链接 -> 下载音频 -> 转录 -> 稿本 -> 分段 -> 导出 segments -> 备份
+    - 功能 D（export）：仅同步 *_segments.json 到下游目录（.env 中配置 SEGMENTS_EXPORT_DIR）
 
 与 DeepBrain 的区别：本工程只负责「链接 -> 音频 -> 转录 -> 分段」，不提取 Pattern。
 所有文件名的前缀均从输入文件名派生（in/Qianjing.txt -> 前缀 'Qianjing_'），
@@ -16,10 +17,11 @@
     python3 pipeline.py status
     python3 pipeline.py transcribe [--vol 101]
     python3 pipeline.py transcript [--vol 101]
-    python3 pipeline.py segment    [--vol 101]
+    python3 pipeline.py segment    [--vol 101] [--no-export]
+    python3 pipeline.py export     [--vol 101] [--export-dir ../AutoSocial/out]
     python3 pipeline.py backup     [--vol 101] [--keep-local]   # 备份本地音频到 GitHub Release 并清理本地 m4a
-    python3 pipeline.py all        [--vol 101] [--no-backup]    # 全流水线：下载 + 转录 + 稿本 + 分段 + 备份
-    python3 pipeline.py sync       [--no-backup] [--keep-local] # 同 all，下载 in/*.txt 新链接并跑全流程（幂等跳过）
+    python3 pipeline.py all        [--vol 101] [--no-export] [--no-backup]    # 全流水线：下载 + 转录 + 稿本 + 分段 + 导出 + 备份
+    python3 pipeline.py sync       [--no-export] [--no-backup] [--keep-local] # 同 all，下载 in/*.txt 新链接并跑全流程（幂等跳过）
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import sys
 from pathlib import Path
 
 from src.audio_io import stage_backup
+from src.export import stage_export, resolve_export_dir
 from src.transcribe import stage_transcribe, get_asr_guard_stats
 from src.transcript import stage_transcript
 from src.segment import stage_segment
@@ -65,6 +68,9 @@ def show_status():
     print(f"  QA Segments      : {segments}")
     print(f"  ASR Model        : {env.get('AUDIO_MODEL', '?')}")
     print(f"  LLM Model        : {env.get('LLM_MODEL', '?')}")
+    export_dir = resolve_export_dir()
+    if export_dir:
+        print(f"  Segments Export  : {export_dir}")
     c1h, c24h = get_asr_guard_stats()
     if c24h:
         print(f"  ASR Guard Usage  : {c1h} (1h) / {c24h} (24h)")
@@ -84,7 +90,8 @@ def show_status():
         print("  All audio processed and backed up. Run segment next if needed.")
 
 
-def stage_all(vols=None, no_backup=False, delete_local=True, ignore_asr_limit=False):
+def stage_all(vols=None, no_backup=False, delete_local=True, ignore_asr_limit=False,
+              no_export=False, export_dir=None):
     # 阶段 0：先读取 in/*.txt 下载新链接（同时缓存 og:audio 直链供 ASR 直接使用）。
     run_download_phase(verbose=True)
 
@@ -94,6 +101,10 @@ def stage_all(vols=None, no_backup=False, delete_local=True, ignore_asr_limit=Fa
         (lambda: stage_transcript(vols=vols, verbose=True), "transcript"),
         (lambda: stage_segment(vols=vols, verbose=True), "segment"),
     ]
+    if not no_export and resolve_export_dir(export_dir) is not None:
+        steps.append(
+            (lambda: stage_export(vols=vols, dest_dir=export_dir, verbose=True), "export")
+        )
     if not no_backup:
         steps.append(
             (lambda: stage_backup(vols=vols, delete_local=delete_local, verbose=True), "backup")
@@ -165,11 +176,12 @@ def run_download_phase(in_dir=None, verbose=True):
     return bases, resolved, links
 
 
-def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True, ignore_asr_limit=False):
-    """读取 in/*.txt 的链接 -> 下载音频 -> 转录(直链优先/OSS兜底) -> 稿本 -> 分段 -> GitHub 备份。
+def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True,
+               ignore_asr_limit=False, no_export=False, export_dir=None):
+    """读取 in/*.txt 的链接 -> 下载音频 -> 转录(直链优先/OSS兜底) -> 稿本 -> 分段 -> 导出 segments -> GitHub 备份。
 
     每个阶段只对「尚未完成」的集执行（按产物文件是否存在判定），
-    因此重跑可安全续跑：已下载/转录/分段/备份的会被跳过，缺哪补哪。
+    因此重跑可安全续跑：已下载/转录/分段/导出/备份的会被跳过，缺哪补哪。
     GitHub Release 仅做归档备份，放在文本全部产出之后执行，不阻塞转录与分段。
     """
     # ---- Phase 1: 下载音频（从 in/*.txt 读取链接并下载，顺手记录直链供 ASR 使用）----
@@ -205,6 +217,16 @@ def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True, ig
     print("=" * 64)
     stage_segment(bases=bases, verbose=verbose)
 
+    # ---- Phase 4.5: 导出 *_segments.json 到下游目录（可选，配置 SEGMENTS_EXPORT_DIR 后生效）----
+    exp_stats = {"copied": 0, "skipped": 0, "failed": 0, "dest": ""}
+    exp_target = None if no_export else resolve_export_dir(export_dir)
+    if exp_target is not None:
+        print("\n" + "=" * 64)
+        print("  Phase: export (同步 *_segments.json 到下游)")
+        print("=" * 64)
+        stage_export(bases=bases, dest_dir=exp_target, verbose=verbose,
+                     stats_out=exp_stats)
+
     # ---- Phase 5: GitHub Release 备份（仅归档，不阻塞转录/分段）----
     bk_stats = {"new": 0, "exist": 0, "failed": 0, "deleted": 0}
     if not no_backup:
@@ -230,6 +252,7 @@ def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True, ig
     sg_new = sum(1 for b in bases if (not pre[b][2]) and seg_ok(b))
     sg_exist = sum(1 for b in bases if pre[b][2])
     sg_fail = sum(1 for b in bases if (not pre[b][2]) and not seg_ok(b))
+    exp_fail = exp_stats["failed"]
     bk_fail = bk_stats["failed"]
 
     print(f"  链接总数            : {len(links)}")
@@ -237,6 +260,13 @@ def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True, ig
     print(f"  转录  新增 {tr_new} / 已存在 {tr_exist} / 失败 {tr_fail}")
     print(f"  稿本  新增 {tx_new} / 已存在 {tx_exist} / 失败 {tx_fail}")
     print(f"  分段  新增 {sg_new} / 已存在 {sg_exist} / 失败 {sg_fail}")
+    if no_export:
+        print("  导出  (已跳过 --no-export)")
+    elif exp_target is not None:
+        print(
+            f"  导出  同步 {exp_stats['copied']} / 已最新 {exp_stats['skipped']} / "
+            f"失败 {exp_fail} -> {exp_stats['dest']}"
+        )
     if no_backup:
         print("  备份  (已跳过 --no-backup)")
     else:
@@ -248,6 +278,9 @@ def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True, ig
         print("  ⚠ 存在失败项，重新运行 `python3 pipeline.py sync` 可续跑"
               "（已完成的会自动跳过）。")
         return 1
+    if exp_fail:
+        print("  ✓ 转录/稿本/分段已全部完成；⚠ 部分 segments 导出失败，可运行 `python3 pipeline.py export` 补同步。")
+        return 1
     if bk_fail:
         print("  ✓ 转录/稿本/分段已全部完成；⚠ 部分音频备份失败，可运行 `python3 pipeline.py backup` 补传。")
         return 1
@@ -256,16 +289,28 @@ def stage_sync(in_dir=None, verbose=True, no_backup=False, delete_local=True, ig
     return 0
 
 
+def _run_segment_and_export(vols=None, no_export=False, export_dir=None):
+    rc = stage_segment(vols=vols, verbose=True)
+    if rc == 0 and not no_export and resolve_export_dir(export_dir) is not None:
+        exp_rc = stage_export(vols=vols, dest_dir=export_dir, verbose=True)
+        if exp_rc:
+            return exp_rc
+    return rc
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="PodcastDownloader Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Stages: status, transcribe, transcript, segment, backup, all, sync",
+        epilog="Stages: status, transcribe, transcript, segment, export, backup, all, sync",
     )
     parser.add_argument("stage", nargs="?", default="status",
-                        choices=["status", "transcribe", "transcript", "segment", "backup", "all", "sync"])
+                        choices=["status", "transcribe", "transcript", "segment", "export", "backup", "all", "sync"])
     parser.add_argument("--vol", help="处理单集（如 101）")
     parser.add_argument("--in-dir", help="链接目录（默认 in/）")
+    parser.add_argument("--export-dir", help="覆盖 .env 中的 SEGMENTS_EXPORT_DIR（仅同步 *_segments.json）")
+    parser.add_argument("--no-export", action="store_true",
+                        help="segment/sync/all 时跳过自动同步 *_segments.json 到 SEGMENTS_EXPORT_DIR")
     parser.add_argument("--no-backup", action="store_true",
                         help="sync/all 时跳过末尾的 GitHub Release 音频备份")
     parser.add_argument("--keep-local", action="store_true",
@@ -295,13 +340,17 @@ def main():
         "transcribe": lambda: stage_transcribe(vols=vols, verbose=True,
                                                ignore_asr_limit=args.ignore_asr_limit),
         "transcript": lambda: stage_transcript(vols=vols, verbose=True),
-        "segment": lambda: stage_segment(vols=vols, verbose=True),
+        "segment": lambda: _run_segment_and_export(vols=vols, no_export=args.no_export,
+                                                   export_dir=args.export_dir),
+        "export": lambda: stage_export(vols=vols, dest_dir=args.export_dir, verbose=True),
         "backup": lambda: stage_backup(vols=vols, delete_local=delete_local, verbose=True),
         "all": lambda: stage_all(vols, no_backup=args.no_backup, delete_local=delete_local,
-                                 ignore_asr_limit=args.ignore_asr_limit),
+                                 ignore_asr_limit=args.ignore_asr_limit,
+                                 no_export=args.no_export, export_dir=args.export_dir),
         "sync": lambda: stage_sync(in_dir=args.in_dir, verbose=True,
                                    no_backup=args.no_backup, delete_local=delete_local,
-                                   ignore_asr_limit=args.ignore_asr_limit),
+                                   ignore_asr_limit=args.ignore_asr_limit,
+                                   no_export=args.no_export, export_dir=args.export_dir),
     }
     try:
         return stages[args.stage]()

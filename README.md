@@ -43,7 +43,8 @@ PodcastDownloader/
     ├── audio_io.py        # 本地音频转码 + 上传到 GitHub Release
     ├── transcribe.py      # 功能 A(1)：ASR 转录 -> raw JSON
     ├── transcript.py      # 功能 A(2)：raw JSON -> 可读稿
-    └── segment.py         # 功能 B：LLM 问答切分 -> segments
+    ├── segment.py         # 功能 B：LLM 问答切分 -> segments
+    └── export.py          # 功能 D：仅同步 *_segments.json 到下游目录（可选）
 ```
 
 ## 配置（.env）
@@ -59,6 +60,7 @@ GITHUB_TOKEN=                                    # 可选，gh 已登录可留�
 LLM_API_KEY=sk-xxxx
 LLM_BASE_URL=https://llm-tvey7rva6yydj3qy.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
 LLM_MODEL=qwen3.7-max-2026-06-08
+SEGMENTS_EXPORT_DIR=../AutoSocial/out            # 可选：自动仅同步 *_segments.json 到下游目录
 ```
 
 ## 依赖
@@ -75,12 +77,13 @@ python3 pipeline.py status                 # 查看进度
 python3 pipeline.py all                    # 全流水线：下载 -> 转录 -> 稿本 -> 分段 -> 备份
 python3 pipeline.py transcribe --vol 101  # 单集：ASR 转录（直链优先，失败自动回退阿里云临时 OSS）
 python3 pipeline.py transcript --vol 101  # 单集：生成可读稿
-python3 pipeline.py segment    --vol 101  # 单集：LLM 分段
+python3 pipeline.py segment    --vol 101  # 单集：LLM 分段（若配置 SEGMENTS_EXPORT_DIR 则自动导出）
+python3 pipeline.py export                # 仅同步 *_segments.json 到 SEGMENTS_EXPORT_DIR（不复制 .raw.json / .txt）
 python3 pipeline.py backup     --vol 101  # 单集：转码 mp3 备份到 GitHub Release 并清理本地 m4a
-python3 pipeline.py sync                   # 读取 in/ 链接 -> 下载 -> 转录 -> 分段 -> 备份（推荐）
+python3 pipeline.py sync                   # 读取 in/ 链接 -> 下载 -> 转录 -> 分段 -> 导出 -> 备份（推荐）
 ```
 
-> `all` 与 `sync` 都会先读取 `in/*.txt` 下载新链接，再跑转录/稿本/分段，最后自动执行 GitHub Release 备份（支持 `--no-backup` 跳过、`--keep-local` 保留本地 `.m4a`）；`all` 额外支持 `--vol` 仅处理单集。
+> `all` 与 `sync` 都会先读取 `in/*.txt` 下载新链接，再跑转录/稿本/分段，若配置了 `SEGMENTS_EXPORT_DIR` 则自动仅同步 `*_segments.json` 到下游目录（可用 `--no-export` 跳过），最后自动执行 GitHub Release 备份（支持 `--no-backup` 跳过、`--keep-local` 保留本地 `.m4a`）；`all` 额外支持 `--vol` 仅处理单集。
 
 处理流程：
 
@@ -90,6 +93,7 @@ in/<前缀>.txt  →  download (本地 .m4a + 缓存 og:audio 直链)
    ▼ transcribe   — 优先直传小宇宙 og:audio 给 paraformer-v2（失败/本地音频自动回退阿里云临时 OSS）→ raw JSON
    ▼ transcript   — raw JSON → 角色分离对话文本
    ▼ segment      — transcript → LLM 问答切分
+   ▼ export       — （可选）仅将 *_segments.json 同步至 SEGMENTS_EXPORT_DIR（如 ../AutoSocial/out）
    ▼ backup       — 转码 16kHz 单声道 mp3 → 备份至 GitHub Release → 确认备份且已转录后自动删除本地 .m4a
 ```
 
