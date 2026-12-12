@@ -128,7 +128,8 @@ python3 pipeline.py sync
    `resources/<系列>/<前缀>Vol.<号>.m4a`（`<系列>` 为 base 中 `_Vol.` 之前部分，
    如 Qianjing；前缀来自 `.txt` 文件名，绝不硬编码）。
 2. **转录 / 稿本 / 分段**：优先把解析到的 `og:audio` 直链直接交给阿里云 `paraformer-v2`（不再等待 GitHub 上传；直链失败或处理本地已有音频时自动回退为 `ffmpeg 16kHz mp3 → DashScope 临时 OSS`），然后依次生成可读稿与分段。
-3. **备份（末尾执行，不阻塞出稿）**：将本地 `.m4a` 转码为 16kHz 单声道 `.mp3` 上传到 **GitHub Release**（默认 `feisimonwangdev/PodcastDownloader`，可用 `GITHUB_REPO` 覆盖；优先使用 `gh` CLI，回退 GitHub REST API 需 `GITHUB_TOKEN`）。确认备份成功且已完成转录后，自动删除本地 `.m4a` 释放磁盘空间；若备份失败不影响已产出的文本，后续执行 `python3 pipeline.py backup` 即可补传。
+3. **导出 segments（可选）**：若 `.env` 或环境变量配置了 `SEGMENTS_EXPORT_DIR`（如 `../AutoSocial/out`），自动仅将 `out/<系列>/*_segments.json` 原子同步到下游目录（不复制 `.raw.json` 与 `_Transcript.txt`，已最新则幂等跳过；可用 `--no-export` 跳过，也可单独运行 `python3 pipeline.py export`）。
+4. **备份（末尾执行，不阻塞出稿）**：将本地 `.m4a` 转码为 16kHz 单声道 `.mp3` 上传到 **GitHub Release**（默认 `feisimonwangdev/PodcastDownloader`，可用 `GITHUB_REPO` 覆盖；优先使用 `gh` CLI，回退 GitHub REST API 需 `GITHUB_TOKEN`）。确认备份成功且已完成转录后，自动删除本地 `.m4a` 释放磁盘空间；若备份失败不影响已产出的文本，后续执行 `python3 pipeline.py backup` 即可补传。
 
 **幂等续跑与防刷熔断**：每个阶段都按产物是否存在来跳过——已下载或已转录的不再重下、已转录的不再转录、已分段的不再分段、Release 已有资产的不再重传。ASR 阶段内置 `state/asr_guard.json` 提交熔断（默认单集 24 小时最多 3 次、全局 1 小时最多 15 次，防外部脚本失败循环重复计费；人工强制重跑可加 `--ignore-asr-limit`）。中途失败或新增链接后重新运行 `sync` 即可，**缺哪补哪**。
 
